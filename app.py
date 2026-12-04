@@ -17,6 +17,9 @@ role=system messages make the upstream gateway call fail (the site emits a
 generic error event), so system text is folded into the first user message.
 Upstream "error" stream events and contentless streams surface as 502s,
 never as silent empty completions.
+The stream's first event carries messageMetadata.modelId (the model that
+actually answered); a mismatch against the requested model fails the job
+instead of silently passing through.
 """
 import asyncio, json, os, queue, random, re, threading, time, uuid
 
@@ -49,7 +52,7 @@ MODELS = {
 }
 
 STATE = {"state": "booting", "last_error": "", "last_model": "",
-         "stats": {"ok": 0, "errors": 0, "jobs": 0}}
+         "stats": {"ok": 0, "errors": 0, "botid_403": 0, "mismatch": 0, "jobs": 0}}
 JOBS = queue.Queue()
 
 app = FastAPI()
@@ -205,7 +208,18 @@ class BrowserWorker(threading.Thread):
                 pass
 
     def _ensure_page(self):
-        if self.page is None:
+        try:
+            if self.page is None or self.page.is_closed():
+                raise RuntimeError("page gone")
+            self.page.evaluate("() => 1")
+        except Exception:
+            try:
+                if self.ctx is not None:
+                    self.ctx.close()
+            except Exception:
+                pass
+            self.ctx = None
+            self.page = None
             self._launch()
 
     # -- one upstream call ------------------------------------------------
@@ -247,6 +261,14 @@ class BrowserWorker(threading.Thread):
                 STATE["stats"]["errors"] += 1
                 job.events.put(("error", STATE["last_error"]))
                 job.events.put(("end", None))
+                # force a fresh browser next job
+                try:
+                    if self.ctx is not None:
+                        self.ctx.close()
+                except Exception:
+                    pass
+                self.ctx = None
+                self.page = None
 
 
 WORKER = BrowserWorker()
@@ -273,7 +295,8 @@ def parse_stream_line(line):
 
 
 class StreamCollector:
-    """Consumes a job's event queue, yielding parsed upstream events."""
+    """Consumes a job's event queue, yielding parsed upstream events and
+    enforcing the served-model attribution check."""
 
     def __init__(self, job, bridge_model, upstream_id):
         self.job = job
@@ -300,6 +323,8 @@ class StreamCollector:
                 self.error = payload
                 return
             if kind == "end":
+                if not self.saw_finish and not self.saw_text and not self.error:
+                    self.error = "upstream returned no content (stream ended without finish)"
                 return
             ev = parse_stream_line(payload)
             if ev is None:
@@ -308,12 +333,23 @@ class StreamCollector:
                 self.status = ev["__status"]
                 if self.status != 200:
                     body = ev.get("__body", "")
+                    if self.status == 403:
+                        STATE["stats"]["botid_403"] += 1
                     self.error = f"upstream HTTP {self.status}: {body[:200]}"
                     return
                 continue
             if "__exception" in ev:
                 self.error = "upstream fetch exception: " + ev["__exception"][:200]
                 return
+            if ev.get("type") == "start":
+                md = ev.get("messageMetadata") or {}
+                self.served_model = md.get("modelId")
+                self.served_name = md.get("modelName")
+                if self.served_model and self.served_model != self.upstream_id:
+                    STATE["stats"]["mismatch"] += 1
+                    self.error = (f"served model mismatch: requested {self.upstream_id}, "
+                                  f"answered by {self.served_model}")
+                    return
             if ev.get("type") == "error":
                 detail = str(ev.get("errorText", "unknown upstream error"))
                 try:
