@@ -1,0 +1,14 @@
+[Unit]
+Description=TryingOpen web-chat bridge (browser-driven, OpenAI-compatible)
+After=network.target
+
+[Service]
+Type=simple
+User=youruser
+WorkingDirectory=/opt/tryingopen-bridge
+ExecStart=/usr/bin/xvfb-run -a /opt/tryingopen-bridge/venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 18624
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
