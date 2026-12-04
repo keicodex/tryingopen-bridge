@@ -11,8 +11,12 @@ Upstream models (picker ids):
   kimi-k3.1           -> moonshotai/kimi-k3.1            (Bedrock gateway)
   deepseek-v4.1-flash -> deepseek/deepseek-v4.1-flash-1017 (Vertex gateway)
 
-Upstream "error" stream events surface as 502s, never as silent empty
-completions.
+The /api/open body must NOT send strict:true — strict mode is the site's
+zero-retention "Self Chat" mode, which refuses gateway-only models.
+role=system messages make the upstream gateway call fail (the site emits a
+generic error event), so system text is folded into the first user message.
+Upstream "error" stream events and contentless streams surface as 502s,
+never as silent empty completions.
 """
 import asyncio, json, os, queue, random, re, threading, time, uuid
 
@@ -52,8 +56,13 @@ app = FastAPI()
 
 
 def flatten_messages(messages):
-    """OpenAI messages -> AI SDK UI messages (text parts only)."""
+    """OpenAI messages -> AI SDK UI messages (text parts only).
+
+    The upstream /api/open cannot take role=system messages (the gateway
+    call fails and the site emits a generic error event), so system text is
+    folded into the first user message as a preamble."""
     out = []
+    system_texts = []
     for m in messages or []:
         role = m.get("role", "user")
         content = m.get("content", "")
@@ -62,10 +71,23 @@ def flatten_messages(messages):
                 c.get("text", "") for c in content
                 if isinstance(c, dict) and c.get("type") in ("text", None) and c.get("text"))
         content = str(content or "")
-        if role not in ("user", "assistant", "system"):
+        if role == "system":
+            if content.strip():
+                system_texts.append(content)
+            continue
+        if role not in ("user", "assistant"):
             role = "user"
         out.append({"id": uuid.uuid4().hex, "role": role,
                     "parts": [{"type": "text", "text": content}]})
+    if system_texts:
+        preamble = "\n\n".join(system_texts)
+        for m in out:
+            if m["role"] == "user":
+                m["parts"][0]["text"] = preamble + "\n\n" + m["parts"][0]["text"]
+                break
+        else:
+            out.insert(0, {"id": uuid.uuid4().hex, "role": "user",
+                           "parts": [{"type": "text", "text": preamble}]})
     return out
 
 
@@ -83,7 +105,7 @@ async ({model, messages, pushName}) => {
     trigger: 'submit-message',
     messageId: lastUser ? lastUser.id : uid(),
     model: model,
-    strict: true
+    strict: false
   };
   const ctrl = new AbortController();
   const to = setTimeout(() => ctrl.abort(), 230000);
