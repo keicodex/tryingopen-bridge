@@ -122,6 +122,8 @@ curl http://127.0.0.1:18624/v1/chat/completions \
 - **Throughput is deliberately low:** one request at a time with a polite interval. TryingOpen is a small team's free service whose programmatic gate explicitly points API users elsewhere; this bridge exists to make a browser chat reachable from OpenAI-compatible tooling at human cadence. Keep the rate limits as they are and be a good citizen.
 - **Text only:** the upstream chat has no tool calling, and only the two models above are wired up.
 
+*This project was made using [REA Bridge](https://github.com/keicodex/rea-bridge).*
+
 ---
 
 <p align="center">
